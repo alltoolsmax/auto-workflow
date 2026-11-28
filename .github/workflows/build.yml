@@ -1,0 +1,90 @@
+name: Build Auto WorkFlow
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-awf
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: win
+          - os: macos-15-intel
+            name: mac
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Cài thư viện
+        run: npm install
+      - name: Tạo icon từ assets/logo.svg
+        run: npm i --no-save sharp png2icons && node tools/make-icons.js
+      - name: Lấy số phiên bản từ tag (v1.0.1 -> 1.0.1)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+      - name: Điền khóa công khai bản quyền (nếu có secret AWF_PUBLIC_KEY)
+        shell: bash
+        env:
+          AWF_PUBLIC_KEY: ${{ secrets.AWF_PUBLIC_KEY }}
+        run: node tools/set-pubkey.js
+      - name: Build Windows
+        if: matrix.name == 'win'
+        run: |
+          npx electron-builder --win nsis --x64 --publish never
+          node tools/make-downloads.js win
+          Compress-Archive -Path dist/downloads/auto_workflow_win.exe -DestinationPath dist/downloads/auto_workflow_win.zip -Force
+          if (!(Test-Path dist/downloads/auto_workflow_win.zip)) { exit 1 }
+      - name: Build macOS
+        if: matrix.name == 'mac'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          for ARCH in x64 arm64; do
+            for TRY in 1 2 3; do
+              npx electron-builder --mac dmg --$ARCH --publish never && break
+              [ $TRY = 3 ] && exit 1
+              echo "Đóng gói $ARCH lỗi, thử lại lần $((TRY+1))…"; hdiutil info | grep -o '/dev/disk[0-9]*' | sort -u | xargs -n1 hdiutil detach -force 2>/dev/null; sleep 15
+            done
+          done
+          for APP in dist/mac/*.app dist/mac-arm64/*.app; do codesign --verify --deep --strict "$APP"; done
+          node tools/make-downloads.js mac
+          (cd dist/downloads && zip -0 auto_workflow_mac.zip auto_workflow_mac_apple.dmg auto_workflow_mac_intel.dmg && unzip -l auto_workflow_mac.zip)
+      - name: Đưa lên Releases
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Auto WorkFlow $TAG" --notes "Auto WorkFlow - Mr. Huỳnh $TAG" --target "${{ github.sha }}" || sleep 10
+          gh release upload "$TAG" dist/downloads/* --clobber
+          gh release edit "$TAG" --latest || true
+      - name: Lưu bản build (khi không phát hành)
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-workflow-${{ matrix.name }}
+          path: dist/downloads/*
